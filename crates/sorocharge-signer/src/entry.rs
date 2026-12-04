@@ -14,8 +14,8 @@ use crate::error::SorochargeError;
 /// in a shape the reference SDKs don't also produce.
 pub type Address = ScAddress;
 
-/// Decodes a SEP-23 strkey (`G...` account, `C...` contract, `M...` muxed
-/// account) into an [`Address`].
+/// Decodes a SEP-23 strkey (`G...` account or `C...` contract) into an
+/// [`Address`].
 ///
 /// The protocol adapters this library serves receive addresses as JSON
 /// strings, while every structure built, signed, and verified here carries
@@ -26,12 +26,37 @@ pub type Address = ScAddress;
 /// address") rather than a generic parse error, per the constraint that
 /// every public error variant is distinct enough to act on differently.
 ///
+/// Note: `M...` muxed-account strkeys are **not** supported. `ScAddress`
+/// only has `Account` (`G...`) and `Contract` (`C...`) variants; a muxed
+/// account is a `MuxedAccount`, not an `ScAddress`, and will be rejected
+/// with [`SorochargeError::InvalidAddress`].
+///
 /// # Errors
 ///
 /// Returns [`SorochargeError::InvalidAddress`] with `strkey` set to the
 /// input string whenever it fails to decode into an [`ScAddress`]: bad
 /// length, bad base32, a broken checksum, or a well-formed strkey of a
-/// type that is not an address (e.g. a secret key).
+/// type that is not an address (e.g. a secret key or a muxed account).
+///
+/// # Examples
+///
+/// ```
+/// use sorocharge_signer::parse_address;
+///
+/// // A valid G... account address decodes successfully.
+/// let addr = parse_address("GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7")?;
+/// // The returned Address is an ScAddress::Account variant.
+/// assert!(matches!(addr, stellar_xdr::ScAddress::Account(_)));
+///
+/// // A valid C... contract address decodes successfully.
+/// let contract = parse_address("CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH")?;
+/// assert!(matches!(contract, stellar_xdr::ScAddress::Contract(_)));
+///
+/// // An invalid strkey returns InvalidAddress carrying the original string.
+/// let err = parse_address("not-a-valid-address").unwrap_err();
+/// assert!(matches!(err, sorocharge_signer::SorochargeError::InvalidAddress { .. }));
+/// # Ok::<(), sorocharge_signer::SorochargeError>(())
+/// ```
 pub fn parse_address(strkey: &str) -> Result<Address, SorochargeError> {
     strkey
         .parse::<Address>()
@@ -340,12 +365,16 @@ fn random_nonce() -> Result<i64, SorochargeError> {
 ///
 /// # Errors
 ///
-/// Returns [`SorochargeError::UnsupportedCredentialType`] for a
-/// `credential` this build of the library does not yet construct XDR for,
-/// [`SorochargeError::XdrEncodingFailed`] if a value can't be encoded
-/// into its XDR-constrained shape (e.g. a `VecM` length limit), and
-/// [`SorochargeError::NonceGenerationFailed`] if the OS random-number source
-/// fails while drawing the nonce.
+/// - [`SorochargeError::AmountNonPositive`] if `params.amount` is zero or
+///   negative.
+/// - [`SorochargeError::EmptyDelegateSigners`] if `credential` is
+///   [`CredentialKind::Delegated`] with an empty signer list.
+/// - [`SorochargeError::DuplicateDelegateSigner`] if `credential` is
+///   [`CredentialKind::Delegated`] with any repeated signer address.
+/// - [`SorochargeError::XdrEncodingFailed`] if any value can't be encoded
+///   into its XDR-constrained shape (e.g. a `VecM` length limit).
+/// - [`SorochargeError::NonceGenerationFailed`] if the OS random-number
+///   source fails while drawing the nonce.
 ///
 /// # Example
 ///

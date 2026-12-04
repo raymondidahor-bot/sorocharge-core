@@ -1,7 +1,7 @@
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use stellar_xdr::{
-    AccountId, PublicKey, ScAddress, ScSymbol, ScVal, SorobanAuthorizedFunction,
-    SorobanAuthorizedInvocation, SorobanCredentials, Uint256,
+    AccountId, PublicKey, ScAddress, ScVal, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
+    SorobanCredentials, Uint256,
 };
 
 use crate::entry::{Address, ChargeParams};
@@ -28,11 +28,12 @@ fn extract_transfer_args(
     let SorobanAuthorizedFunction::ContractFn(invoke) = &invocation.function else {
         return Err(SorochargeError::UnexpectedInvocationShape);
     };
-    let expected_name: ScSymbol = "transfer"
-        .try_into()
-        .map(ScSymbol)
-        .map_err(|_| SorochargeError::UnexpectedInvocationShape)?;
-    if invoke.function_name != expected_name {
+    // Compared as raw bytes rather than by building an `ScSymbol` from the
+    // literal: that conversion is fallible, and its only possible failure
+    // would be a bug in this crate, not a property of the entry, so it must
+    // not be reported as `UnexpectedInvocationShape`. Comparing bytes keeps
+    // every return of that variant tied to the entry's actual shape.
+    if invoke.function_name.0.as_slice() != b"transfer" {
         return Err(SorochargeError::UnexpectedInvocationShape);
     }
     let [ScVal::Address(from), ScVal::Address(to), ScVal::I128(amount_parts)] =
@@ -171,19 +172,20 @@ fn is_valid_ed25519_signature(address: &Address, payload: &[u8; 32], scval: &ScV
 ///    asset/amount/recipient, regardless of whose key actually signed it —
 ///    added per this project's brief to resolve spec ambiguity toward the
 ///    more conservative reading.
-/// 6. [`SorochargeError::AmountNonPositive`] — the caller's
-///    `expected.amount` is zero or negative, so no signed entry could ever
-///    legitimately match it; this precondition is checked before the amount
-///    diff so the caller's own invalid expectation is reported as such
-///    rather than surfacing as [`SorochargeError::AmountMismatch`].
-/// 7. [`SorochargeError::AmountMismatch`] — the amount differs.
-/// 8. [`SorochargeError::RecipientMismatch`] — the recipient differs.
-/// 9. [`SorochargeError::InvalidSignature`] — no signable node (the
-///    top-level address, or, for `Delegated`, any delegate) carries a valid
-///    ed25519 signature over the reconstructed `HashIdPreimage`. A
-///    `Delegated` entry's account-contract-specific signing *policy*
-///    (how many delegates must sign, or which) is unknowable here — this
-///    only proves at least one attached signature is genuine.
+/// 7. [`SorochargeError::AmountNonPositive`] — the entry's own transfer
+///    amount is zero or negative (the `i128` value embedded in the signed
+///    invocation). `expected.amount` has already been proved positive by
+///    step 1; this step catches a non-positive amount on the entry side,
+///    reported distinctly so it doesn't surface as
+///    [`SorochargeError::AmountMismatch`].
+/// 8. [`SorochargeError::AmountMismatch`] — the amount differs.
+/// 9. [`SorochargeError::RecipientMismatch`] — the recipient differs.
+/// 10. [`SorochargeError::InvalidSignature`] — no signable node (the
+///     top-level address, or, for `Delegated`, any delegate) carries a valid
+///     ed25519 signature over the reconstructed `HashIdPreimage`. A
+///     `Delegated` entry's account-contract-specific signing *policy*
+///     (how many delegates must sign, or which) is unknowable here — this
+///     only proves at least one attached signature is genuine.
 ///
 /// # Errors
 ///
@@ -316,11 +318,10 @@ pub fn verify_entry(
 ///
 /// # Errors
 ///
-/// Returns [`SorochargeError::InvalidSignature`] if the summed weight of
-/// delegates whose signatures verify is below `threshold`. An individual
-/// signature that fails to verify, or a signer absent from
-/// `signers_with_weights`, is not itself an error — it simply contributes no
-/// weight, so the entry fails only if the remaining weight falls short.
+/// Returns [`SorochargeError::InvalidSignature`] if the total valid
+/// signature weight is below the threshold. Nodes whose key or signature
+/// cannot be verified are silently skipped rather than immediately
+/// rejected — only the aggregate weight decides.
 ///
 /// Returns [`SorochargeError::ExpiredEntry`] or
 /// [`SorochargeError::ExpirationExceedsAllowance`] for an entry that has
@@ -335,6 +336,55 @@ pub fn verify_entry(
 /// only accepts legacy `Address` credentials for pull mode. However, any
 /// direct caller of `sorocharge-signer` using `Delegated` credentials is
 /// exposed to this gap, and this function provides the missing verification.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use ed25519_dalek::{Signer as DalekSigner, SigningKey};
+/// use sorocharge_signer::{
+///     build_charge_entry, parse_address, sign_entry, verify_delegated_threshold,
+///     Address, ChargeParams, CredentialKind, SorochargeError, Signer,
+/// };
+/// use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
+///
+/// struct LocalSigner(SigningKey);
+///
+/// impl Signer for LocalSigner {
+///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
+///         Ok(self.0.sign(preimage).to_bytes())
+///     }
+///     fn address(&self) -> Address {
+///         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+///             self.0.verifying_key().to_bytes(),
+///         ))))
+///     }
+/// }
+///
+/// let delegate = LocalSigner(SigningKey::from_bytes(&[0x11; 32]));
+/// let params = ChargeParams {
+///     asset_contract: parse_address("CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH")?,
+///     amount: 1_000,
+///     payer: parse_address("GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7")?,
+///     recipient: parse_address("GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N")?,
+///     valid_until_ledger: 100_000,
+/// };
+///
+/// // A single delegate with threshold=1: one valid signature satisfies the policy.
+/// let unsigned = build_charge_entry(
+///     &params,
+///     CredentialKind::Delegated {
+///         signers: vec![delegate.address()],
+///     },
+/// )?;
+/// let network = "Test SDF Network ; September 2015";
+/// let signed = sign_entry(unsigned, &delegate, network)?;
+///
+/// let weights = vec![(delegate.address(), 1u32)];
+/// verify_delegated_threshold(&signed, &params, 99_999, network, &weights, 1)?;
+/// # Ok(())
+/// # }
+/// ```
 pub fn verify_delegated_threshold(
     entry: &SignedEntry,
     expected: &ChargeParams,
@@ -567,6 +617,40 @@ mod tests {
             Err(SorochargeError::ExpiredEntry {
                 valid_until_ledger: f.valid_until_ledger,
                 current_ledger: f.valid_until_ledger,
+            })
+        );
+    }
+
+    /// `current_ledger` is a `u32`, and `0` is its smallest representable
+    /// value. A ledger of 0 precedes every real expiry ledger, so the entry
+    /// is still live and verification must reach the signature check rather
+    /// than treating the boundary itself as suspicious. This also pins that
+    /// the expiry comparison does not compute a "previous ledger" that would
+    /// underflow at 0.
+    #[test]
+    fn accepts_an_entry_at_the_lowest_possible_current_ledger() {
+        let f = load("legacy_transfer_signed");
+        assert!(
+            f.valid_until_ledger > 0,
+            "fixture must expire after ledger 0 for this boundary to be meaningful"
+        );
+        let result = verify_entry(&f.signed, &f.expected, 0, &f.network_passphrase);
+        assert_eq!(result, Ok(()));
+    }
+
+    /// `u32::MAX` is past every representable expiration ledger, so the entry
+    /// is expired. Reporting [`SorochargeError::ExpiredEntry`] here also pins
+    /// that the check does not add to `current_ledger` (which would overflow
+    /// and panic in debug builds) before comparing it.
+    #[test]
+    fn rejects_an_entry_at_the_highest_possible_current_ledger() {
+        let f = load("legacy_transfer_signed");
+        let result = verify_entry(&f.signed, &f.expected, u32::MAX, &f.network_passphrase);
+        assert_eq!(
+            result,
+            Err(SorochargeError::ExpiredEntry {
+                valid_until_ledger: f.valid_until_ledger,
+                current_ledger: u32::MAX,
             })
         );
     }
@@ -853,6 +937,92 @@ mod tests {
         assert_eq!(result, Err(SorochargeError::UnexpectedInvocationShape));
     }
 
+    /// Re-wraps the legacy fixture with `mutate` applied to its root
+    /// invocation's contract call, then runs `verify_entry` on it. Expiry
+    /// is left valid, so the shape check is the first thing that can fail.
+    fn verify_with_mutated_contract_fn(
+        mutate: impl FnOnce(&mut stellar_xdr::InvokeContractArgs),
+    ) -> Result<(), SorochargeError> {
+        let f = load("legacy_transfer_signed");
+        let xdr_entry = f.signed.as_xdr().clone();
+        let mut root_invocation = xdr_entry.root_invocation.clone();
+        let SorobanAuthorizedFunction::ContractFn(invoke) = &mut root_invocation.function else {
+            panic!("fixture root invocation should be a contract call");
+        };
+        mutate(invoke);
+        let tampered = SignedEntry(SorobanAuthorizationEntry {
+            credentials: xdr_entry.credentials,
+            root_invocation,
+        });
+        verify_entry(
+            &tampered,
+            &f.expected,
+            f.valid_until_ledger - 1,
+            &f.network_passphrase,
+        )
+    }
+
+    #[test]
+    fn rejects_a_function_other_than_transfer() {
+        let result = verify_with_mutated_contract_fn(|invoke| {
+            invoke.function_name = stellar_xdr::ScSymbol("approve".try_into().unwrap());
+        });
+        assert_eq!(result, Err(SorochargeError::UnexpectedInvocationShape));
+    }
+
+    #[test]
+    fn rejects_a_function_name_that_only_prefixes_transfer() {
+        let result = verify_with_mutated_contract_fn(|invoke| {
+            invoke.function_name = stellar_xdr::ScSymbol("transfer_from".try_into().unwrap());
+        });
+        assert_eq!(result, Err(SorochargeError::UnexpectedInvocationShape));
+    }
+
+    #[test]
+    fn rejects_transfer_with_the_wrong_argument_count() {
+        let result = verify_with_mutated_contract_fn(|invoke| {
+            let mut args = invoke.args.to_vec();
+            args.pop();
+            invoke.args = args.try_into().unwrap();
+        });
+        assert_eq!(result, Err(SorochargeError::UnexpectedInvocationShape));
+    }
+
+    #[test]
+    fn rejects_transfer_with_a_wrongly_typed_amount_argument() {
+        let result = verify_with_mutated_contract_fn(|invoke| {
+            let mut args = invoke.args.to_vec();
+            args[2] = ScVal::U64(1);
+            invoke.args = args.try_into().unwrap();
+        });
+        assert_eq!(result, Err(SorochargeError::UnexpectedInvocationShape));
+    }
+
+    #[test]
+    fn rejects_a_root_invocation_that_is_not_a_contract_call() {
+        let f = load("legacy_transfer_signed");
+        let xdr_entry = f.signed.as_xdr().clone();
+        let mut root_invocation = xdr_entry.root_invocation.clone();
+        root_invocation.function =
+            SorobanAuthorizedFunction::CreateContractHostFn(stellar_xdr::CreateContractArgs {
+                contract_id_preimage: stellar_xdr::ContractIdPreimage::Asset(
+                    stellar_xdr::Asset::Native,
+                ),
+                executable: stellar_xdr::ContractExecutable::StellarAsset,
+            });
+        let tampered = SignedEntry(SorobanAuthorizationEntry {
+            credentials: xdr_entry.credentials,
+            root_invocation,
+        });
+        let result = verify_entry(
+            &tampered,
+            &f.expected,
+            f.valid_until_ledger - 1,
+            &f.network_passphrase,
+        );
+        assert_eq!(result, Err(SorochargeError::UnexpectedInvocationShape));
+    }
+
     mod delegated_threshold {
         use super::*;
         use crate::entry::{build_charge_entry_with_nonce, CredentialKind, UnsignedEntry};
@@ -1017,6 +1187,68 @@ mod tests {
                     signature_expiration_ledger: 1_000,
                     allowed_until_ledger: 900,
                 })
+            );
+        }
+
+        /// A node whose signature bytes fail Ed25519 verification is silently
+        /// skipped — its weight is not added — rather than causing the
+        /// function to return [`SorochargeError::InvalidSignature`]
+        /// immediately. This pins the "skip invalid, aggregate remaining"
+        /// semantics so a future refactor that changes `continue` to an
+        /// early return would be caught here.
+        #[test]
+        fn node_with_invalid_signature_bytes_is_silently_skipped() {
+            let delegates = [delegate(0x01), delegate(0x02)];
+            // Only delegate(0x01) signs; delegate(0x02)'s node stays void.
+            let (signed, params) = build_signed_delegated(&delegates, &[0], 1_000, 1_000, NETWORK);
+
+            // Replace delegate(0x02)'s void signature with a structurally-
+            // valid scval whose 64-byte signature field is garbage — the
+            // public key is a valid curve point (from the already-signed
+            // node) so VerifyingKey::from_bytes succeeds, but verify() will
+            // reject the random signature bytes.
+            let SorobanCredentials::AddressWithDelegates(mut creds) =
+                signed.as_xdr().credentials.clone()
+            else {
+                panic!("expected AddressWithDelegates credentials");
+            };
+
+            let signed_node_scval = creds
+                .delegates
+                .iter()
+                .find(|d| d.signature != ScVal::Void)
+                .map(|d| d.signature.clone())
+                .expect("one node should have been signed");
+            let (good_public_key, _) = extract_account_signature(&signed_node_scval)
+                .expect("signed node should carry an extractable key");
+
+            let mut delegate_vec: Vec<_> = creds.delegates.iter().cloned().collect();
+            for node in &mut delegate_vec {
+                if node.signature == ScVal::Void {
+                    // Valid key so from_bytes succeeds, but [0xAA; 64] is not
+                    // a valid ed25519 signature over any payload.
+                    node.signature =
+                        build_account_signature_scval(good_public_key, [0xAAu8; 64]).unwrap();
+                    break;
+                }
+            }
+            creds.delegates = delegate_vec.try_into().unwrap();
+            let tampered = SignedEntry::from_xdr(SorobanAuthorizationEntry {
+                credentials: SorobanCredentials::AddressWithDelegates(creds),
+                root_invocation: signed.as_xdr().root_invocation.clone(),
+            });
+
+            let weights: Vec<(Address, u32)> =
+                delegates.iter().map(|(_, a)| (a.clone(), 1)).collect();
+
+            // threshold=1; delegate(0x01) signed correctly so total weight = 1 ≥ threshold.
+            // The tampered node must be silently skipped, not cause an error.
+            let result = verify_delegated_threshold(&tampered, &params, 500, NETWORK, &weights, 1);
+            assert_eq!(
+                result,
+                Ok(()),
+                "a node with an invalid ed25519 signature must be silently skipped, \
+                 not cause an immediate InvalidSignature return"
             );
         }
 
